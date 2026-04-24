@@ -87,6 +87,9 @@ static void sigint_handler(int signo) {
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
+    // ========== 第一步：解析命令行参数 ==========
+    // 例：./llama-completion -m model.gguf -p "你好" -n 100
+    // params 里存了模型路径、prompt、生成数量、采样参数等一切配置
     common_params params;
     g_params = &params;
 
@@ -126,9 +129,15 @@ int main(int argc, char ** argv) {
 
     LOG_INF("%s: llama backend init\n", __func__);
 
+    // ========== 第二步：初始化后端和加载模型 ==========
+    // 初始化计算后端（Metal GPU / CUDA / CPU）
     llama_backend_init();
     llama_numa_init(params.numa);
 
+    // 三个核心对象，贯穿整个推理过程：
+    // model: 模型权重（从 GGUF 文件读进来，约 986MB）
+    // ctx:   推理上下文（含 KV Cache 内存、logits 缓冲区）
+    // smpl:  采样器链（temperature → top-k → top-p → 最终选 token）
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     common_sampler * smpl = nullptr;
@@ -142,6 +151,10 @@ int main(int argc, char ** argv) {
     // load the model and apply lora adapter, if any
     LOG_INF("%s: load the model and apply lora adapter, if any\n", __func__);
 
+    // common_init_from_params 内部做了三件事：
+    //   1. llama_model_load()    读 GGUF → 权重放进内存（或 mmap）
+    //   2. llama_new_context()   分配 KV Cache 内存
+    //   3. common_sampler_init() 根据参数构建采样器链
     auto llama_init = common_init_from_params(params);
 
     ctx   = llama_init->context();
@@ -547,6 +560,11 @@ int main(int argc, char ** argv) {
     bool input_echo    = true;
     bool display       = true;
 
+    // ========== 主循环用到的四个计数器 ==========
+    // n_past:     KV Cache 里当前已有多少个 token（= 已处理 token 总数）
+    // n_remain:   还需要生成多少个新 token（倒计时，减到 0 停止）
+    // n_consumed: embd_inp（prompt token 列表）已经喂了多少个进去
+    // n_session:  session 缓存相关，初学可忽略
     int n_past             = 0;
     int n_remain           = params.n_predict;
     int n_consumed         = 0;
@@ -561,6 +579,9 @@ int main(int argc, char ** argv) {
     console::set_display(DISPLAY_TYPE_PROMPT);
     display = params.display_prompt;
 
+    // embd: 当前这一轮要喂给 Transformer 的 token ID 列表
+    //   Prefill 阶段：存 prompt 的一批 token（最多 n_batch 个）
+    //   Decode  阶段：只存 1 个（上一步刚采样出来的新 token）
     std::vector<llama_token> embd;
 
     // single-token antiprompts
@@ -591,8 +612,11 @@ int main(int argc, char ** argv) {
         embd_inp.push_back(decoder_start_token_id);
     }
 
+    // ========== 第三步：主循环 ==========
+    // 循环条件：还需要生成（n_remain > 0）且没遇到终止词
     while ((n_remain != 0 && !is_antiprompt) || params.interactive) {
-        // predict
+        // ---- 3a. Transformer 推理 ----
+        // embd 非空时才需要推理（第一轮 embd 是空的，会跳过直接去填充）
         if (!embd.empty()) {
             // Note: (n_ctx - 4) here is to match the logic for commandline prompt handling via
             // --prompt or --file which uses the same value.
@@ -614,6 +638,7 @@ int main(int argc, char ** argv) {
                 // - take the n_keep first tokens from the original prompt (via n_past)
                 // - take half of the last (n_ctx - n_keep) tokens and recompute the logits in batches
 
+                // KV Cache 快满了（n_past + 本轮 token 数 >= 上限）
                 if (n_past + (int) embd.size() >= n_ctx) {
                     if (!params.ctx_shift){
                         LOG_WRN("\n\n%s: context full and context shift is disabled => stopping\n", __func__);
@@ -626,11 +651,13 @@ int main(int argc, char ** argv) {
                     }
 
                     const int n_left    = n_past - params.n_keep;
-                    const int n_discard = n_left/2;
+                    const int n_discard = n_left/2; // 丢掉中间一半，保留开头(n_keep)和最近一半
 
                     LOG_DBG("context full, swapping: n_past = %d, n_left = %d, n_ctx = %d, n_keep = %d, n_discard = %d\n",
                             n_past, n_left, n_ctx, params.n_keep, n_discard);
 
+                    // 从 KV Cache 删除中间那段（滑动窗口）
+                    // 效果：[系统prompt | ~~旧对话~~ | 最近对话] → [系统prompt | 最近对话]
                     llama_memory_seq_rm (mem, 0, params.n_keep            , params.n_keep + n_discard);
                     llama_memory_seq_add(mem, 0, params.n_keep + n_discard, n_past, -n_discard);
 
@@ -692,6 +719,13 @@ int main(int argc, char ** argv) {
             if (!embd.empty()) {
                 const bool is_last_batch = (n_consumed >= (int) embd_inp.size());
                 const bool save_now = session_do_save && is_last_batch;
+                // ★★★ 核心调用：把 embd 里的 token 喂给 Transformer ★★★
+                // 内部流程：
+                //   1. 把 token ID 打包成 llama_batch
+                //   2. 调 llama_decode(ctx, batch)
+                //   3. llama_decode 构建计算图（qwen2.cpp）并执行（ggml）
+                //   4. 结果（logits）写入 ctx，KV Cache 也同步更新
+                //   5. n_past += embd.size()
                 if (!common_prompt_batch_decode(ctx, embd, n_past, params.n_batch, path_session, save_now)) {
                     return 1;
                 }
@@ -708,16 +742,23 @@ int main(int argc, char ** argv) {
             }
         }
 
-        embd.clear();
+        embd.clear(); // 推理完了，清空，准备装下一轮的 token
 
+        // ---- 3b. 决定下一轮 embd 装什么 ----
         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+            // === Decode 阶段：prompt 已全部处理完，开始生成新 token ===
 
+            // ★★★ 核心调用：从 ctx 的 logits 中采样出下一个 token ★★★
+            // 内部流程：logits[151936] → temperature缩放 → top-k过滤
+            //           → top-p过滤 → 按概率随机选一个 → token ID
             const llama_token id = common_sampler_sample(smpl, ctx, -1);
 
+            // 告知采样器刚选了这个 token（用于重复惩罚统计）
             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
 
             // LOG_DBG("last: %s\n", string_from(ctx, smpl->prev.to_vector()).c_str());
 
+            // 把新 token 放入 embd，下一轮循环会把它喂给 Transformer
             embd.push_back(id);
 
             if (params.conversation_mode && !waiting_for_first_input && !llama_vocab_is_eog(vocab, id)) {
@@ -727,12 +768,14 @@ int main(int argc, char ** argv) {
             // echo this to console
             input_echo = true;
 
-            // decrement remaining sampling budget
+            // 生成计数减一，减到 0 退出循环
             --n_remain;
 
             LOG_DBG("n_remain: %d\n", n_remain);
         } else {
-            // some user input remains from prompt or interaction, forward it to processing
+            // === Prefill 阶段：prompt 还没喂完，从 embd_inp 取一批继续喂 ===
+            // n_batch 是每次最多处理多少 token（通常 512 或 2048）
+            // 如果 prompt 很长，会分多轮循环喂完
             LOG_DBG("embd_inp.size(): %d, n_consumed: %d\n", (int) embd_inp.size(), n_consumed);
             while ((int) embd_inp.size() > n_consumed) {
                 embd.push_back(embd_inp[n_consumed]);
@@ -743,12 +786,13 @@ int main(int argc, char ** argv) {
 
                 ++n_consumed;
                 if ((int) embd.size() == params.n_batch) {
-                    break;
+                    break; // 装满一个 batch 就停，下轮循环继续装剩余的
                 }
             }
         }
 
-        // display text
+        // ---- 3c. 打印输出 ----
+        // token ID → 文字片段（可能是半个中文字，多个 token 拼成完整字）
         if (input_echo && display) {
             for (auto id : embd) {
                 const std::string token_str = common_token_to_piece(ctx, id, params.special);
