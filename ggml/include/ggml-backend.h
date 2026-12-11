@@ -241,6 +241,15 @@ extern "C" {
     };
     typedef struct ggml_backend_feature * (*ggml_backend_get_features_t)(ggml_backend_reg_t reg);
 
+    // Optional read-only weight range import (e.g. zero-copy mmap on UMA iGPUs).
+    // When tensor is NULL, returns whether buft supports weight import.
+    typedef bool (*ggml_backend_weight_import_layout_t)(
+            ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor,
+            size_t * zero_tail, size_t * min_alignment);
+    // The borrowed host range [base, base + size) must stay valid until the returned buffer is freed.
+    typedef ggml_backend_buffer_t (*ggml_backend_import_weight_range_t)(
+            ggml_backend_buffer_type_t buft, const void * base, size_t size);
+
     //
     // Backend registry
     //

@@ -137,6 +137,7 @@ struct llama_model_loader {
     size_t size_done = 0;
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
+    std::set<const ggml_tensor *> mapped_weights;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -257,6 +258,11 @@ struct llama_model_loader {
     // read a byte range of a weight's data
     // with mmap, returns a pointer into the mapping, otherwise reads into buf and returns buf
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
+
+    bool bind_mapped_weights(ggml_context * ctx, ggml_backend_buffer_type_t buft,
+            std::vector<ggml_backend_buffer_ptr> & buffers, llama_file_views & views,
+            ggml_backend_weight_import_layout_t get_layout = nullptr,
+            ggml_backend_import_weight_range_t import_range = nullptr);
 
     // Returns false if cancelled by progress_callback
     bool load_all_data(

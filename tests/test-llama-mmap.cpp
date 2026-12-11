@@ -218,6 +218,89 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+static void check_file_view(testing & t, const std::filesystem::path & path) {
+    const size_t page = llama_file_view::page_size();
+    if (!page) {
+        t.skip("llama_file_view is unavailable on this platform");
+        return;
+    }
+
+    llama_file file(path.string().c_str(), "rb");
+    const int fd = file.file_id();
+    const size_t file_len = file.size();
+
+    t.assert_true("reject negative fd", !llama_file_view::map(-1, 0, 16, 0));
+    t.assert_true("reject zero bytes", !llama_file_view::map(fd, 0, 0, 0));
+    t.assert_true("reject offset past EOF", !llama_file_view::map(fd, file_len + 1, 16, 0));
+    t.assert_true("reject range past EOF", !llama_file_view::map(fd, file_len - 16, 32, 0));
+
+    auto is_zero = [](const uint8_t * ptr, size_t n) {
+        return std::all_of(ptr, ptr + n, [](uint8_t b) { return b == 0; });
+    };
+
+    // Read-only private view without tail.
+    {
+        auto view = llama_file_view::map(fd, 32, 96, 0);
+        if (t.assert_true("map private view without tail", view != nullptr)) {
+            t.assert_equal(size_t(32), view->prefix);
+            const auto * p = static_cast<const uint8_t *>(view->base) + view->prefix;
+            t.assert_true("private view matches file", matches(p, 32, 96));
+        }
+    }
+
+    // Intra-page zero tail clears only tail bytes and leaves sibling view untouched.
+    {
+        auto view_a = llama_file_view::map(fd, 32, 64, 128);
+        auto view_b = llama_file_view::map(fd, 96, 128, 0);
+        if (t.assert_true("map intra-page tail and sibling", view_a != nullptr && view_b != nullptr)) {
+            const auto * a = static_cast<const uint8_t *>(view_a->base) + view_a->prefix;
+            const auto * b = static_cast<const uint8_t *>(view_b->base) + view_b->prefix;
+            t.assert_true("intra-page payload matches", matches(a, 32, 64));
+            t.assert_true("intra-page tail is zeroed", is_zero(a + 64, 128));
+            t.assert_true("sibling view untouched", matches(b, 96, 128));
+        }
+    }
+
+    // Cross-page tail mid-file clears remainder of last file page; anonymous zero page provides the rest.
+    {
+        const size_t offset = page - 64;
+        const size_t bytes  = 32;
+        const size_t tail   = 256;
+        auto view = llama_file_view::map(fd, offset, bytes, tail);
+        if (t.assert_true("map cross-page tail mid-file", view != nullptr)) {
+            const auto * p = static_cast<const uint8_t *>(view->base) + view->prefix;
+            t.assert_true("cross-page payload matches", matches(p, offset, bytes));
+            t.assert_true("cross-page tail is zeroed", is_zero(p + bytes, tail));
+        }
+    }
+
+    // Exact page boundary: full tail comes from anonymous zero page.
+    {
+        const size_t offset = page - 128;
+        const size_t bytes  = 128;
+        const size_t tail   = 320;
+        auto view = llama_file_view::map(fd, offset, bytes, tail);
+        if (t.assert_true("map exact page-boundary tail", view != nullptr)) {
+            const auto * p = static_cast<const uint8_t *>(view->base) + view->prefix;
+            t.assert_true("page-boundary payload matches", matches(p, offset, bytes));
+            t.assert_true("page-boundary tail is zeroed", is_zero(p + bytes, tail));
+        }
+    }
+
+    // Cross-page tail at EOF.
+    {
+        const size_t bytes  = 128;
+        const size_t offset = file_len - bytes;
+        const size_t tail   = page + 64;
+        auto view = llama_file_view::map(fd, offset, bytes, tail);
+        if (t.assert_true("map cross-page tail at EOF", view != nullptr)) {
+            const auto * p = static_cast<const uint8_t *>(view->base) + view->prefix;
+            t.assert_true("EOF payload matches", matches(p, offset, bytes));
+            t.assert_true("EOF tail is zeroed", is_zero(p + bytes, tail));
+        }
+    }
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +311,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_file_view", [&] (testing & t) { check_file_view(t, test_file.path); });
     return t.summary();
 }

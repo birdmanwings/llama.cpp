@@ -171,6 +171,11 @@ static bool ggml_cuda_register_host_enabled() {
     return enabled;
 }
 
+static bool ggml_cuda_weight_import_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_ENABLE_WEIGHT_IMPORT");
+    return enabled;
+}
+
 static bool ggml_cuda_fusion_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
     return disabled;
@@ -1274,6 +1279,72 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11030
+#define GGML_CUDA_WEIGHT_IMPORT
+static const char * ggml_backend_cuda_buffer_type_mapped_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    return ctx->name.c_str();
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_mapped_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    // Delegate writable allocations (e.g. LoRA / Hadamard) to the regular device buft.
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    return ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_cuda_buffer_type(ctx->device), size);
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_mapped_interface = {
+    /* .get_name         = */ ggml_backend_cuda_buffer_type_mapped_get_name,
+    /* .alloc_buffer     = */ ggml_backend_cuda_buffer_type_mapped_alloc_buffer,
+    /* .alloc_buffer_n   = */ NULL,
+    /* .get_alignment    = */ ggml_backend_cuda_buffer_type_get_alignment,
+    /* .get_max_size     = */ NULL,
+    /* .get_alloc_size   = */ ggml_backend_cuda_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ NULL,
+    /* .is_host          = */ NULL,
+};
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_mapped(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_type bufts[GGML_CUDA_MAX_DEVICES];
+    static bool initialized = false;
+    if (!initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            bufts[i] = {
+                /* .iface   = */ ggml_backend_cuda_buffer_type_mapped_interface,
+                /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context = */ new ggml_backend_cuda_buffer_type_context{ i, GGML_CUDA_NAME + std::to_string(i) + "_Mapped" },
+            };
+        }
+        initialized = true;
+    }
+
+    return &bufts[device];
+}
+#endif // GGML_CUDA_WEIGHT_IMPORT
+
+static bool ggml_backend_buft_is_cuda_mapped(ggml_backend_buffer_type_t buft) {
+#ifdef GGML_CUDA_WEIGHT_IMPORT
+    return buft && buft->iface.get_name == ggml_backend_cuda_buffer_type_mapped_get_name;
+#else
+    GGML_UNUSED(buft);
+    return false;
+#endif // GGML_CUDA_WEIGHT_IMPORT
+}
+
+static bool ggml_backend_cuda_buft_is_readable(ggml_backend_buffer_type_t buft, int device) {
+    if (buft == ggml_backend_cuda_buffer_type(device)) {
+        return true;
+    }
+    return ggml_backend_buft_is_cuda_mapped(buft) &&
+           ((ggml_backend_cuda_buffer_type_context *) buft->context)->device == device;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -3089,6 +3160,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    GGML_ASSERT(!ggml_backend_buft_is_cuda_mapped(buf->buft) && "read-only CUDA weight");
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3098,7 +3170,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_cuda_buft_is_readable(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -3108,6 +3180,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    GGML_ASSERT(!ggml_backend_buft_is_cuda_mapped(buf->buft) && "read-only CUDA weight");
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -3119,7 +3192,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_cuda_buft_is_readable(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -5346,7 +5419,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                        assert(ggml_backend_cuda_buft_is_readable(node->src[j]->buffer->buft, cuda_ctx->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -6150,6 +6223,173 @@ static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend
         : GGML_BACKEND_DEVICE_TYPE_GPU;
 }
 
+#ifdef GGML_CUDA_WEIGHT_IMPORT
+struct ggml_cuda_imported_range {
+    int device = 0;
+    void * host = nullptr;
+    uint8_t * device_ptr = nullptr;
+
+    ~ggml_cuda_imported_range() {
+        if (host) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaHostUnregister(host));
+        }
+    }
+};
+
+static bool ggml_cuda_device_supports_weight_import(int device) {
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return false;
+    }
+    const int physical = ggml_cuda_get_physical_device(device);
+    auto attr = [physical](cudaDeviceAttr a) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, a, physical) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        return v;
+    };
+    // Exclude host-page-table UMA (e.g. GB10/Thor) where coherent host mappings regress decode bandwidth and L2.
+    return attr(cudaDevAttrIntegrated) != 0 &&
+           attr(cudaDevAttrHostRegisterSupported) != 0 &&
+           attr(cudaDevAttrHostRegisterReadOnlySupported) != 0 &&
+           attr(cudaDevAttrCanMapHostMemory) != 0 &&
+           attr(cudaDevAttrPageableMemoryAccessUsesHostPageTables) == 0;
+}
+
+static int ggml_cuda_weight_import_buft_device(ggml_backend_buffer_type_t buft) {
+    if (!buft || !ggml_backend_buft_is_cuda(buft)) {
+        return -1;
+    }
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    if (!ctx || buft != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return -1;
+    }
+    return ggml_cuda_device_supports_weight_import(ctx->device) ? ctx->device : -1;
+}
+
+static bool ggml_cuda_weight_import_layout(
+        ggml_backend_buffer_type_t buft, const ggml_tensor * t,
+        size_t * zero_tail, size_t * min_alignment) {
+    if (ggml_cuda_weight_import_buft_device(buft) < 0) {
+        return false;
+    }
+    if (!t) {
+        return true;
+    }
+    if (t->op != GGML_OP_NONE || !ggml_is_contiguous(t) ||
+            (ggml_is_quantized(t->type) && t->nb[0] != ggml_element_size(t))) {
+        return false;
+    }
+    const size_t bytes = ggml_nbytes(t);
+    const size_t need = bytes ? ggml_backend_buft_get_alloc_size(buft, t) : 0;
+    if (!bytes || need < bytes) {
+        return false;
+    }
+    if (zero_tail) {
+        *zero_tail = need - bytes;
+    }
+    if (min_alignment) {
+        // 16-byte alignment keeps vectorized CUDA loads and cuBLAS Tensor Core paths safe on 32-byte GGUF offsets.
+        *min_alignment = 16;
+    }
+    return true;
+}
+
+static void ggml_backend_cuda_mapped_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    delete (ggml_cuda_imported_range *) buffer->context;
+}
+
+static void * ggml_backend_cuda_mapped_buffer_get_base(ggml_backend_buffer_t buffer) {
+    return ((ggml_cuda_imported_range *) buffer->context)->device_ptr;
+}
+
+static void ggml_backend_cuda_mapped_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_UNUSED_VARS(buffer, tensor, value, offset, size);
+    GGML_ABORT("read-only CUDA weight");
+}
+
+static void ggml_backend_cuda_mapped_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_UNUSED_VARS(buffer, tensor, data, offset, size);
+    GGML_ABORT("read-only CUDA weight");
+}
+
+static void ggml_backend_cuda_mapped_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_cuda_imported_range * r = (ggml_cuda_imported_range *) buffer->context;
+    GGML_ASSERT((uintptr_t) tensor->data >= (uintptr_t) r->device_ptr);
+    const size_t delta = (uintptr_t) tensor->data - (uintptr_t) r->device_ptr;
+    GGML_ASSERT(delta <= buffer->size && offset <= buffer->size - delta && size <= buffer->size - delta - offset);
+    memcpy(data, (const uint8_t *) r->host + delta + offset, size);
+}
+
+static bool ggml_backend_cuda_mapped_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(buffer, src, dst);
+    GGML_ABORT("read-only CUDA weight");
+}
+
+static void ggml_backend_cuda_mapped_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    GGML_UNUSED_VARS(buffer, value);
+    GGML_ABORT("read-only CUDA weight");
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_mapped_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_mapped_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_mapped_buffer_get_base,
+    /* .init_tensor     = */ NULL,
+    /* .memset_tensor   = */ ggml_backend_cuda_mapped_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_cuda_mapped_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_mapped_buffer_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_cuda_mapped_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_cuda_mapped_buffer_clear,
+    /* .reset           = */ NULL,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
+};
+
+static ggml_backend_buffer_t ggml_cuda_import_weight_range(ggml_backend_buffer_type_t buft, const void * base, size_t size) {
+    if (!base || !size) {
+        return nullptr;
+    }
+    const int device = ggml_cuda_weight_import_buft_device(buft);
+    ggml_backend_buffer_type_t mapped_buft = device >= 0 ? ggml_backend_cuda_buffer_type_mapped(device) : nullptr;
+    if (!mapped_buft) {
+        return nullptr;
+    }
+    auto region = std::make_unique<ggml_cuda_imported_range>();
+    region->device = device;
+    ggml_cuda_set_device(device);
+    void * host = const_cast<void *>(base);
+    if (cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterReadOnly) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    region->host = host;
+    void * alias = nullptr;
+    if (cudaHostGetDevicePointer(&alias, host, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    region->device_ptr = (uint8_t *) alias;
+
+    if ((uintptr_t) region->device_ptr % ggml_backend_buft_get_alignment(mapped_buft) != 0) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(mapped_buft, ggml_backend_cuda_mapped_buffer_interface, region.get(), size);
+    region.release();
+    return buf;
+}
+#else
+static bool ggml_cuda_device_supports_weight_import(int device) {
+    GGML_UNUSED(device);
+    return false;
+}
+#endif // GGML_CUDA_WEIGHT_IMPORT
+
 static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
 
@@ -6165,13 +6405,15 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
 #else
     bool events = true;
 #endif
+    const bool mmap_support = props->type != GGML_BACKEND_DEVICE_TYPE_IGPU ||
+        (ggml_cuda_weight_import_enabled() && ggml_cuda_device_supports_weight_import(ctx->device));
 
     props->caps = {
         /* .async                 = */ true,
         /* .host_buffer           = */ host_buffer,
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ events,
-        /* .mmap_support          = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
+        /* .mmap_support          = */ mmap_support,
     };
 }
 
@@ -6197,7 +6439,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 
     // check if all the sources are allocated on this device
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda(op->src[i]->buffer->buft)) {
+        if (op->src[i] && op->src[i]->buffer &&
+                (ggml_backend_buft_is_cuda(op->src[i]->buffer->buft) || ggml_backend_buft_is_cuda_mapped(op->src[i]->buffer->buft))) {
             ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)op->src[i]->buffer->buft->context;
             if (buft_ctx->device != dev_ctx->device) {
                 return false;
@@ -6687,7 +6930,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    return ((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_mapped(buft)) && buft->device == dev) ||
+           (integrated && ggml_backend_buft_is_cuda_host(buft));
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -6850,6 +7094,14 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#ifdef GGML_CUDA_WEIGHT_IMPORT
+    if (strcmp(name, "ggml_backend_weight_import_layout") == 0) {
+        return ggml_cuda_weight_import_enabled() ? (void *) (ggml_backend_weight_import_layout_t) ggml_cuda_weight_import_layout : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_import_weight_range") == 0) {
+        return ggml_cuda_weight_import_enabled() ? (void *) (ggml_backend_import_weight_range_t) ggml_cuda_import_weight_range : nullptr;
+    }
+#endif // GGML_CUDA_WEIGHT_IMPORT
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

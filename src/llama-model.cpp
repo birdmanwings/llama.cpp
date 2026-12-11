@@ -1363,6 +1363,8 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    // Destroy backend buffers before releasing their borrowed host ranges.
+    llama_file_views weight_views;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2048,6 +2050,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
+        // Backends without buffer_from_host_ptr (e.g. CUDA iGPU) can import mmap weight ranges directly.
+        const bool all_mapped = !buffer_from_host_ptr_supported && ml.use_mmap && !use_mlock && !ctx_key.lazy && !ml.no_alloc && is_default_buft &&
+            ml.bind_mapped_weights(ctx, buft, bufs, pimpl->weight_views);
 
         if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
@@ -2070,7 +2075,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
-        } else {
+        } else if (!all_mapped) {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
                 buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer

@@ -1644,6 +1644,123 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+struct mapped_weight_span {
+    ggml_tensor * tensor;
+    size_t offset;
+    size_t end;
+};
+
+static void bind_tensor_to_buffer(
+        ggml_backend_buffer_t buf, ggml_tensor * t, size_t offset_in_buf,
+        std::set<const ggml_tensor *> & mapped_weights) {
+    auto * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+    if (ggml_backend_tensor_alloc(buf, t, base + offset_in_buf) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("failed to bind mapped weight");
+    }
+    mapped_weights.insert(t);
+}
+
+bool llama_model_loader::bind_mapped_weights(ggml_context * ctx, ggml_backend_buffer_type_t buft,
+        std::vector<ggml_backend_buffer_ptr> & buffers, llama_file_views & views,
+        ggml_backend_weight_import_layout_t get_layout,
+        ggml_backend_import_weight_range_t import_range) {
+    const size_t page = llama_file_view::page_size();
+    if (!page || !buft) {
+        return false;
+    }
+    if (!get_layout || !import_range) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (!reg) {
+            return false;
+        }
+        get_layout   = (ggml_backend_weight_import_layout_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_weight_import_layout");
+        import_range = (ggml_backend_import_weight_range_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_import_weight_range");
+    }
+    if (!get_layout || !import_range || !get_layout(buft, nullptr, nullptr, nullptr)) {
+        return false;
+    }
+
+    std::vector<std::vector<mapped_weight_span>> shard_spans(files.size());
+    size_t total = 0, mapped = 0, padded = 0;
+
+    // 1. Walk tensors: map zero-tail weights privately; collect the rest per shard.
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        ++total;
+        const auto * w = get_weight(t->name);
+        size_t zero_tail = 0, min_align = 1;
+        if (!w || t->data || t->buffer || t->view_src ||
+                !get_layout(buft, t, &zero_tail, &min_align) ||
+                !min_align || page % min_align != 0 || w->offs % min_align != 0) {
+            continue;
+        }
+        const size_t bytes = ggml_nbytes(t);
+        if (!bytes) {
+            continue;
+        }
+
+        const bool has_file_map = w->idx < mappings.size() && mappings[w->idx] && mappings[w->idx]->addr();
+        if (zero_tail == 0 && has_file_map) {
+            shard_spans[w->idx].push_back({ t, w->offs, w->offs + bytes });
+            continue;
+        }
+
+        auto view = llama_file_view::map(files.at(w->idx)->file_id(), w->offs, bytes, zero_tail);
+        ggml_backend_buffer_ptr buf(view ? import_range(buft, view->base, view->size) : nullptr);
+        if (buf) {
+            bind_tensor_to_buffer(buf.get(), t, view->prefix, mapped_weights);
+            views.push_back(std::move(view));
+            buffers.push_back(std::move(buf));
+            ++mapped;
+            padded += zero_tail > 0;
+        }
+    }
+
+    // 2. Per shard, merge adjacent or overlapping pages on the whole-file mmap and register once per run.
+    for (size_t shard = 0; shard < shard_spans.size(); ++shard) {
+        auto & spans = shard_spans[shard];
+        if (spans.empty()) {
+            continue;
+        }
+        std::sort(spans.begin(), spans.end(), [](const mapped_weight_span & a, const mapped_weight_span & b) {
+            return a.offset < b.offset || (a.offset == b.offset && a.end < b.end);
+        });
+
+        const auto * file_base = (const uint8_t *) mappings.at(shard)->addr();
+        for (size_t i = 0; i < spans.size();) {
+            const size_t run_begin = spans[i].offset - (spans[i].offset % page);
+            size_t run_end = spans[i].end;
+            size_t j = i + 1;
+            while (j < spans.size() && spans[j].offset / page <= (run_end - 1) / page + 1) {
+                run_end = std::max(run_end, spans[j].end);
+                ++j;
+            }
+
+            ggml_backend_buffer_ptr buf(import_range(buft, file_base + run_begin, run_end - run_begin));
+            if (buf) {
+                mmaps_used.at(shard).first  = std::min(mmaps_used.at(shard).first,  run_begin);
+                mmaps_used.at(shard).second = std::max(mmaps_used.at(shard).second, run_end);
+
+                for (size_t k = i; k < j; ++k) {
+                    bind_tensor_to_buffer(buf.get(), spans[k].tensor, spans[k].offset - run_begin, mapped_weights);
+                    ++mapped;
+                }
+                buffers.push_back(std::move(buf));
+            }
+            i = j;
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: %zu/%zu weights mapped (%zu private tails)\n", __func__, mapped, total, padded);
+
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (!t->data && !t->buffer && !t->view_src && ggml_nbytes(t) > 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1827,7 +1944,7 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
-            } else {
+            } else if (!mapped_weights.count(cur)) {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
         } else {

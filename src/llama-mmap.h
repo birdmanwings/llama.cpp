@@ -11,11 +11,13 @@
 
 struct llama_file;
 struct llama_mmap;
+struct llama_file_view;
 struct llama_mlock;
 
-using llama_files  = std::vector<std::unique_ptr<llama_file>>;
-using llama_mmaps  = std::vector<std::unique_ptr<llama_mmap>>;
-using llama_mlocks = std::vector<std::unique_ptr<llama_mlock>>;
+using llama_files      = std::vector<std::unique_ptr<llama_file>>;
+using llama_mmaps      = std::vector<std::unique_ptr<llama_mmap>>;
+using llama_file_views = std::vector<std::unique_ptr<llama_file_view>>;
+using llama_mlocks     = std::vector<std::unique_ptr<llama_mlock>>;
 
 struct llama_file {
     llama_file(const char * fname, const char * mode, bool use_direct_io = false);
@@ -63,6 +65,22 @@ struct llama_mmap {
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
+};
+
+struct llama_file_view {
+    static size_t page_size();
+    static std::unique_ptr<llama_file_view> map(int fd, size_t offset, size_t bytes, size_t zero_tail);
+
+    ~llama_file_view();
+    llama_file_view(const llama_file_view &) = delete;
+    llama_file_view & operator=(const llama_file_view &) = delete;
+
+    void * const base;
+    const size_t size;
+    const size_t prefix; // file data starts this many bytes from base
+
+private:
+    llama_file_view(void * base, size_t size, size_t prefix) : base(base), size(size), prefix(prefix) {}
 };
 
 struct llama_mlock {

@@ -7,6 +7,8 @@
 #include <cstring>
 #include <climits>
 #include <cstdlib>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
@@ -920,6 +922,81 @@ const bool llama_mmap::SUPPORTED  = true;
 #else
 const bool llama_mmap::SUPPORTED  = false;
 #endif
+
+// llama_file_view
+
+size_t llama_file_view::page_size() {
+#if defined(_POSIX_MAPPED_FILES) && defined(MAP_ANONYMOUS)
+    static const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? (size_t) page : 0;
+#else
+    return 0;
+#endif
+}
+
+std::unique_ptr<llama_file_view> llama_file_view::map(int fd, size_t offset, size_t bytes, size_t zero_tail) {
+#if defined(_POSIX_MAPPED_FILES) && defined(MAP_ANONYMOUS)
+    const size_t page = page_size();
+    struct stat st;
+    if (fd < 0 || !page || !bytes || fstat(fd, &st) != 0 || st.st_size < 0 ||
+        offset > (uint64_t) st.st_size || bytes > (uint64_t) st.st_size - offset) {
+        return nullptr;
+    }
+
+    const size_t prefix = offset % page;
+    const size_t file_offset = offset - prefix;
+    if ((uint64_t) file_offset > (uint64_t) std::numeric_limits<off_t>::max()) {
+        return nullptr;
+    }
+    if (bytes > SIZE_MAX - prefix || zero_tail > SIZE_MAX - prefix - bytes) {
+        return nullptr;
+    }
+    const size_t file_size = prefix + bytes;
+    const size_t size = file_size + zero_tail;
+    if (size > SIZE_MAX - (page - 1)) {
+        return nullptr;
+    }
+
+    // Reserve anonymous zero pages past the last file page; keep file overlay private.
+    void * base = zero_tail ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+                            : mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, (off_t) file_offset);
+    if (base == MAP_FAILED) {
+        return nullptr;
+    }
+    std::unique_ptr<llama_file_view> view(new (std::nothrow) llama_file_view(base, size, prefix));
+    if (!view) {
+        munmap(base, size);
+        return nullptr;
+    }
+    if (zero_tail) {
+        if (mmap(base, file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t) file_offset) == MAP_FAILED) {
+            return nullptr;
+        }
+        // Only clear the remainder inside the last file page; bytes past it are already backed by anonymous zero pages.
+        const size_t rem_in_last_file_page = (page - file_size % page) % page;
+        const size_t clear_bytes = std::min(zero_tail, rem_in_last_file_page);
+        if (clear_bytes > 0) {
+            memset((uint8_t *) base + file_size, 0, clear_bytes);
+        }
+        if (mprotect(base, size, PROT_READ) != 0) {
+            return nullptr;
+        }
+    }
+    return view;
+#else
+    GGML_UNUSED(fd);
+    GGML_UNUSED(offset);
+    GGML_UNUSED(bytes);
+    GGML_UNUSED(zero_tail);
+    return nullptr;
+#endif
+}
+
+llama_file_view::~llama_file_view() {
+#if defined(_POSIX_MAPPED_FILES) && defined(MAP_ANONYMOUS)
+    munmap(base, size);
+#endif
+}
 
 // llama_mlock
 
