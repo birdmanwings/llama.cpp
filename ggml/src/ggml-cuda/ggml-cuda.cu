@@ -6237,7 +6237,7 @@ struct ggml_cuda_imported_range {
     }
 };
 
-static bool ggml_cuda_device_supports_weight_import(int device) {
+static bool ggml_cuda_weight_import_register_flags(int device, unsigned int * flags) {
     if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
         return false;
     }
@@ -6250,12 +6250,27 @@ static bool ggml_cuda_device_supports_weight_import(int device) {
         }
         return v;
     };
-    // Exclude host-page-table UMA (e.g. GB10/Thor) where coherent host mappings regress decode bandwidth and L2.
-    return attr(cudaDevAttrIntegrated) != 0 &&
-           attr(cudaDevAttrHostRegisterSupported) != 0 &&
-           attr(cudaDevAttrHostRegisterReadOnlySupported) != 0 &&
-           attr(cudaDevAttrCanMapHostMemory) != 0 &&
-           attr(cudaDevAttrPageableMemoryAccessUsesHostPageTables) == 0;
+    if (!attr(cudaDevAttrIntegrated) ||
+        !attr(cudaDevAttrHostRegisterSupported) ||
+        !attr(cudaDevAttrCanMapHostMemory)) {
+        return false;
+    }
+
+    // cudaHostRegister on PROT_READ mmap needs ReadOnly unless the GPU uses host page tables.
+    const bool read_only        = attr(cudaDevAttrHostRegisterReadOnlySupported) != 0;
+    const bool host_page_tables = attr(cudaDevAttrPageableMemoryAccessUsesHostPageTables) != 0;
+    if (!read_only && !host_page_tables) {
+        return false;
+    }
+
+    if (flags) {
+        *flags = cudaHostRegisterMapped | (read_only ? cudaHostRegisterReadOnly : 0u);
+    }
+    return true;
+}
+
+static bool ggml_cuda_device_supports_weight_import(int device) {
+    return ggml_cuda_weight_import_register_flags(device, nullptr);
 }
 
 static int ggml_cuda_weight_import_buft_device(ggml_backend_buffer_type_t buft) {
@@ -6359,11 +6374,15 @@ static ggml_backend_buffer_t ggml_cuda_import_weight_range(ggml_backend_buffer_t
     if (!mapped_buft) {
         return nullptr;
     }
+    unsigned int flags = 0;
+    if (!ggml_cuda_weight_import_register_flags(device, &flags)) {
+        return nullptr;
+    }
     auto region = std::make_unique<ggml_cuda_imported_range>();
     region->device = device;
     ggml_cuda_set_device(device);
     void * host = const_cast<void *>(base);
-    if (cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterReadOnly) != cudaSuccess) {
+    if (cudaHostRegister(host, size, flags) != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }
